@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 — unreleased
+
+- Several items at once: Insert marks rows (numbered in the order marked). Enter pastes them joined (texts and paths a
+  line each, file lists as one list), Ctrl+Enter — or Enter when a picture is among them — one by one: Ctrl+V is taken
+  with RegisterHotKey only while items are waiting (no keyboard hook) and passed on after the next item is on the
+  clipboard. Ends after the last item, on a new copy, when the popup opens, or from the tray menu.
+- `LBF_CLIP_DRY=1`: nothing is put on the clipboard and no key is taken or sent; stderr says what would be (tests).
+
 ## 0.3.0 — unreleased
 
 - Text from pictures: for an image item the Paste as… menu offers "Paste the text in this picture (OCR)" — the CF_DIB is

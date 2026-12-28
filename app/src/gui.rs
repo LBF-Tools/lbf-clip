@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Tray icon + history popup: snippets first, then the history; "Paste as…" transforms; a preview of the selection.
+//! Tray icon + history popup: snippets first, then the history; "Paste as…" transforms; a preview of the selection;
+//! several marked items joined or pasted one by one.
 
+use crate::queue::{self, Queue};
 use crate::settings::Settings;
 use crate::snippets::{self, Snippet};
 use crate::store::{Content, History};
@@ -42,8 +44,11 @@ const MSG_INIT: u32 = lbf_ui::WM_TOOL + 3;
 const MSG_OCR: u32 = lbf_ui::WM_TOOL + 4;
 const MENU_OCR: u16 = 999;
 const HOTKEY_ID: i32 = 1;
+/// Ctrl+V, taken only while marked items wait to be pasted one by one.
+const HOTKEY_NEXT: i32 = 2;
 const TIMER_SAVE: usize = 1;
 const TIMER_PASTE: usize = 2;
+const TIMER_NEXT: usize = 3;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "LBF Clip";
 
@@ -51,6 +56,7 @@ const MENU_SHOW: u16 = 900;
 const MENU_PAUSE: u16 = 901;
 const MENU_CLEAR: u16 = 902;
 const MENU_AUTOSTART: u16 = 903;
+const MENU_STOP_QUEUE: u16 = 904;
 const MENU_LANG_SYS: u16 = 910;
 const MENU_LANG_EN: u16 = 911;
 const MENU_LANG_FA: u16 = 912;
@@ -79,6 +85,11 @@ struct App {
     /// The rows shown, in list order.
     shown: Vec<Row>,
     snippets: Vec<Snippet>,
+    /// Rows marked with Insert, in the order they were marked.
+    marks: Vec<Row>,
+    queue: Queue,
+    /// `LBF_CLIP_DRY=1`: nothing is put on the clipboard, no key is taken or sent; stderr says what would be (tests).
+    dry: bool,
     paused: bool,
     /// Clipboard sequence number produced by our own writes (not recorded again).
     own_seq: u32,
@@ -102,6 +113,9 @@ pub fn run(paths: AppPaths, common: CommonSettings, background: bool) {
         hotkey: None,
         shown: vec![],
         snippets: vec![],
+        marks: vec![],
+        queue: Queue::default(),
+        dry: std::env::var("LBF_CLIP_DRY").is_ok_and(|v| v == "1"),
         // LBF_CLIP_PAUSED=1 starts paused (tests: nothing you copy meanwhile is recorded).
         paused: std::env::var("LBF_CLIP_PAUSED").is_ok_and(|v| v == "1"),
         own_seq: 0,
@@ -216,6 +230,9 @@ impl App {
     }
 
     fn tray_tip(&self) -> String {
+        if self.queue.is_active() {
+            return tr_args("tray-tip-queue", &[("n", Arg::Str(num(self.queue.left())))]);
+        }
         match self.hotkey_label() {
             Some(h) => tr_args("tray-tip", &[("hotkey", Arg::from(h))]),
             None => tr("tray-tip-nohotkey"),
@@ -237,7 +254,12 @@ impl App {
 
     fn capture(&mut self, w: Win) {
         let seq = clipboard::sequence_number();
-        if self.paused || seq == self.own_seq || clipboard::is_private_content() {
+        if seq == self.own_seq {
+            return;
+        }
+        // Something new was copied: that is what Ctrl+V should paste now.
+        self.stop_queue(w);
+        if self.paused || clipboard::is_private_content() {
             return;
         }
         if let Some(owner) = clipboard::owner_process_name()
@@ -278,15 +300,17 @@ impl App {
         shown.extend(self.history.items.iter().filter(|i| hit(&i.content.search_text())).map(|i| Row::Item(i.id)));
         ui.list.clear();
         for row in &shown {
+            // Marked rows start with their place in the order.
+            let mark = self.marks.iter().position(|m| m == row).map(|i| format!("[{}] ", num(i + 1))).unwrap_or_default();
             match *row {
                 Row::Snippet(i) => {
                     let s = &self.snippets[i];
-                    let r = ui.list.push_row(&[&format!("✎ {}  ·  {}", s.name, preview(&Content::Text(s.text.clone()))), &tr("snippet")]);
+                    let r = ui.list.push_row(&[&format!("{mark}✎ {}  ·  {}", s.name, preview(&Content::Text(s.text.clone()))), &tr("snippet")]);
                     ui.list.set_row_color(r, TextColor::Accent);
                 }
                 Row::Item(id) => {
                     let Some(it) = self.history.get(id) else { continue };
-                    let text = if it.pinned { format!("📌 {}", preview(&it.content)) } else { preview(&it.content) };
+                    let text = format!("{mark}{}{}", if it.pinned { "📌 " } else { "" }, preview(&it.content));
                     let r = ui.list.push_row(&[&text, &ago(it.time)]);
                     ui.list.set_row_color(r, if it.pinned { TextColor::Accent } else { TextColor::Normal });
                 }
@@ -295,7 +319,10 @@ impl App {
         if !shown.is_empty() {
             ui.list.select_only(0);
         }
-        let hint = if self.paused {
+        let hint = if !self.marks.is_empty() {
+            let key = if queue::joined(&self.marked()).is_some() { "hint-marked" } else { "hint-marked-picture" };
+            tr_args(key, &[("n", Arg::Str(num(self.marks.len())))])
+        } else if self.paused {
             tr("paused-banner")
         } else if self.hotkey.is_none() {
             tr_args(
@@ -308,7 +335,7 @@ impl App {
             tr("hint")
         };
         ui.hint.set_text(&hint);
-        ui.hint.set_color(Some(if self.paused { TextColor::Bad } else { TextColor::Muted }));
+        ui.hint.set_color(Some(if self.paused && self.marks.is_empty() { TextColor::Bad } else { TextColor::Muted }));
         self.shown = shown;
         // SAFETY: repaint our own preview control.
         unsafe {
@@ -340,6 +367,102 @@ impl App {
                 Content::Files(f) => Some(f.join("\r\n")),
                 Content::Image { .. } => None,
             },
+        }
+    }
+
+    // ---- several items ------------------------------------------------------------------
+
+    /// Insert: marks the selected row (or takes the mark off) and goes to the next one.
+    fn toggle_mark(&mut self) {
+        let Some(row) = self.selected_row() else { return };
+        let at = self.ui().list.selected().first().copied().unwrap_or(0);
+        match self.marks.iter().position(|m| *m == row) {
+            Some(i) => {
+                self.marks.remove(i);
+            }
+            None => self.marks.push(row),
+        }
+        self.refill();
+        self.ui().list.select_only((at + 1).min(self.ui().list.row_count() - 1));
+    }
+
+    fn marked(&self) -> Vec<Content> {
+        self.marks
+            .iter()
+            .filter_map(|m| match *m {
+                Row::Item(id) => self.history.get(id).map(|i| i.content.clone()),
+                Row::Snippet(_) => self.row_text(*m).map(Content::Text),
+            })
+            .collect()
+    }
+
+    /// Enter with marked rows: all of them joined. Pictures cannot be joined; those are pasted one by one.
+    fn use_marked(&mut self, w: Win, paste: bool) {
+        match queue::joined(&self.marked()) {
+            Some(c) => {
+                self.put(w, &c, paste);
+            }
+            None if paste => self.start_queue(w),
+            None => {}
+        }
+    }
+
+    /// From now on each Ctrl+V pastes the next marked item, until all are pasted or something new is copied.
+    fn start_queue(&mut self, w: Win) {
+        let items = self.marked();
+        if items.is_empty() {
+            return;
+        }
+        self.stop_queue(w);
+        if !self.take_paste_key(w) {
+            dialogs::message(Some(w.hwnd), &tr("queue-key-taken"), &tr("app-title"), Icon::Warning);
+            return;
+        }
+        self.queue = Queue::new(items);
+        self.hide_popup(w);
+        self.activate_target();
+        if let Some(t) = &self.tray {
+            t.update(None, Some(&self.tray_tip()));
+            if !self.dry {
+                t.notify(&tr("app-title"), &tr_args("queue-started", &[("n", Arg::Str(num(self.queue.left())))]));
+            }
+        }
+    }
+
+    fn take_paste_key(&self, w: Win) -> bool {
+        self.dry || Hotkey::parse("Ctrl+V").is_some_and(|hk| hotkey::register(w.hwnd, HOTKEY_NEXT, hk))
+    }
+
+    fn stop_queue(&mut self, w: Win) {
+        if !self.queue.is_active() {
+            return;
+        }
+        self.queue = Queue::default();
+        w.kill_timer(TIMER_NEXT);
+        hotkey::unregister(w.hwnd, HOTKEY_NEXT);
+        if let Some(t) = &self.tray {
+            t.update(None, Some(&self.tray_tip()));
+        }
+    }
+
+    /// Ctrl+V while the queue is active.
+    fn paste_next(&mut self, w: Win) {
+        let Some(c) = self.queue.first().cloned() else { return };
+        // Give the key back first, or the Ctrl+V sent below would come here again.
+        hotkey::unregister(w.hwnd, HOTKEY_NEXT);
+        if self.write(w, &c) {
+            self.queue.advance();
+            if self.dry {
+                eprintln!("lbfclip: ctrl+v, {} left", self.queue.left());
+            } else {
+                lbf_win::input::resend_paste();
+            }
+        }
+        if self.queue.is_active() {
+            w.set_timer(TIMER_NEXT, 40);
+        }
+        if let Some(t) = &self.tray {
+            t.update(None, Some(&self.tray_tip()));
         }
     }
 
@@ -400,25 +523,62 @@ impl App {
         self.refill();
     }
 
-    /// Text onto the clipboard (not recorded again) and, with `paste`, into the previous window.
     fn put_text(&mut self, w: Win, text: &str, paste: bool) {
-        {
-            let Some(c) = Opened::open(Some(w.hwnd)) else { return };
-            if !c.empty() {
-                return;
-            }
-            c.set_text(text);
+        self.put(w, &Content::Text(text.to_string()), paste);
+    }
+
+    /// Puts something on the clipboard (not recorded again) and, with `paste`, into the previous window. False when the
+    /// clipboard was not available.
+    fn put(&mut self, w: Win, content: &Content, paste: bool) -> bool {
+        if !self.write(w, content) {
+            return false;
         }
-        self.own_seq = clipboard::sequence_number();
         self.hide_popup(w);
-        let target = HWND(self.target as *mut _);
-        // SAFETY: plain window queries/activation.
-        if paste && unsafe { IsWindow(Some(target)) }.as_bool() {
-            unsafe {
-                let _ = SetForegroundWindow(target);
-            }
+        if paste && self.activate_target() {
             w.set_timer(TIMER_PASTE, 60);
         }
+        true
+    }
+
+    /// Replaces the clipboard's content. False when another program holds the clipboard.
+    fn write(&mut self, w: Win, content: &Content) -> bool {
+        if self.dry {
+            eprintln!("lbfclip: clipboard = {:?}", preview(content));
+            return true;
+        }
+        {
+            let Some(c) = Opened::open(Some(w.hwnd)) else { return false };
+            if !c.empty() {
+                return false;
+            }
+            match content {
+                Content::Text(t) => {
+                    c.set_text(t);
+                }
+                Content::Files(f) => {
+                    c.set_files(f);
+                    c.set_text(&f.join("\r\n"));
+                }
+                Content::Image { dib, .. } => {
+                    c.set_bytes(CF_DIB, dib);
+                }
+            }
+        }
+        self.own_seq = clipboard::sequence_number();
+        true
+    }
+
+    /// Back to the window the popup was opened from.
+    fn activate_target(&self) -> bool {
+        let target = HWND(self.target as *mut _);
+        // SAFETY: plain window queries/activation.
+        unsafe {
+            if self.dry || !IsWindow(Some(target)).as_bool() {
+                return false;
+            }
+            let _ = SetForegroundWindow(target);
+        }
+        true
     }
 
     /// The preview below the list: the selection's full text, or its picture.
@@ -457,6 +617,8 @@ impl App {
     }
 
     fn show_popup(&mut self, w: Win) {
+        self.stop_queue(w);
+        self.marks.clear();
         // SAFETY: plain query.
         let fg = unsafe { GetForegroundWindow() };
         if fg != w.hwnd {
@@ -484,35 +646,9 @@ impl App {
     /// Puts the item on the clipboard; with `paste`, also sends Ctrl+V to the previous window.
     fn use_item(&mut self, w: Win, id: u64, paste: bool) {
         let Some(item) = self.history.get(id).cloned() else { return };
-        {
-            let Some(c) = Opened::open(Some(w.hwnd)) else { return };
-            if !c.empty() {
-                return;
-            }
-            match &item.content {
-                Content::Text(t) => {
-                    c.set_text(t);
-                }
-                Content::Files(f) => {
-                    c.set_files(f);
-                    c.set_text(&f.join("\r\n"));
-                }
-                Content::Image { dib, .. } => {
-                    c.set_bytes(CF_DIB, dib);
-                }
-            }
-        }
-        self.own_seq = clipboard::sequence_number();
-        self.history.touch(id, now());
-        self.schedule_save(w);
-        self.hide_popup(w);
-        let target = HWND(self.target as *mut _);
-        // SAFETY: plain window queries/activation.
-        if paste && unsafe { IsWindow(Some(target)) }.as_bool() {
-            unsafe {
-                let _ = SetForegroundWindow(target);
-            }
-            w.set_timer(TIMER_PASTE, 60);
+        if self.put(w, &item.content, paste) {
+            self.history.touch(id, now());
+            self.schedule_save(w);
         }
     }
 
@@ -534,6 +670,9 @@ impl App {
             0x28 => self.move_selection(1),
             0x21 => self.move_selection(-8),
             0x22 => self.move_selection(8),
+            0x2D => self.toggle_mark(),
+            0x0D if ctrl && !self.marks.is_empty() => self.start_queue(w),
+            0x0D if !self.marks.is_empty() => self.use_marked(w, !shift),
             0x0D if ctrl => self.transform_menu(w),
             0x5D => self.transform_menu(w),
             0x79 if shift => self.transform_menu(w),
@@ -547,11 +686,14 @@ impl App {
             0x2E => match self.selected_row() {
                 Some(Row::Item(id)) => {
                     self.history.remove(id);
+                    self.marks.retain(|m| *m != Row::Item(id));
                     self.schedule_save(w);
                     self.refill();
                 }
                 Some(Row::Snippet(i)) => {
                     self.snippets.remove(i);
+                    // The rows below it moved up.
+                    self.marks.retain(|m| !matches!(m, Row::Snippet(_)));
                     let _ = snippets::save(&self.snippets_path(), &self.snippets);
                     self.refill();
                 }
@@ -590,7 +732,7 @@ impl App {
             Some(h) => tr_args("menu-show", &[("hotkey", Arg::from(h))]),
             None => tr("menu-show-plain"),
         };
-        let items = vec![
+        let mut items = vec![
             Some((MENU_SHOW, show)),
             Some((MENU_PAUSE, tr(if self.paused { "menu-resume" } else { "menu-pause" }))),
             Some((MENU_CLEAR, tr("menu-clear"))),
@@ -608,9 +750,13 @@ impl App {
             Some((MENU_ABOUT, tr("menu-about"))),
             Some((MENU_EXIT, tr("menu-exit"))),
         ];
+        if self.queue.is_active() {
+            items.insert(0, Some((MENU_STOP_QUEUE, tr_args("menu-stop-queue", &[("n", Arg::Str(num(self.queue.left())))]))));
+        }
         let refs: Vec<tray::MenuItem> = items.iter().map(|i| i.as_ref().map(|(id, s)| (*id, s.as_str()))).collect();
         let Some(choice) = tray::popup_menu(w.hwnd, &refs) else { return };
         match choice {
+            MENU_STOP_QUEUE => self.stop_queue(w),
             MENU_SHOW => self.show_popup(w),
             MENU_PAUSE => {
                 self.paused = !self.paused;
@@ -812,7 +958,7 @@ impl Handler for App {
             LVN_KEYDOWN => {
                 // SAFETY: LVN_KEYDOWN carries NMLVKEYDOWN.
                 let kd = unsafe { &*(lparam.0 as *const NMLVKEYDOWN) };
-                if matches!(kd.wVKey, 0x1B | 0x2E) || kd.wVKey == 0x50 {
+                if matches!(kd.wVKey, 0x1B | 0x2D | 0x2E) || kd.wVKey == 0x50 {
                     // SAFETY: plain key-state query.
                     let ctrl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
                     self.on_key(w, kd.wVKey as u32, ctrl as isize);
@@ -823,8 +969,10 @@ impl Handler for App {
         }
     }
 
-    fn on_hotkey(&mut self, w: Win, _id: i32) {
-        if w.is_visible() {
+    fn on_hotkey(&mut self, w: Win, id: i32) {
+        if id == HOTKEY_NEXT {
+            self.paste_next(w);
+        } else if w.is_visible() {
             self.hide_popup(w);
         } else {
             self.show_popup(w);
@@ -842,6 +990,8 @@ impl Handler for App {
             TIMER_PASTE => {
                 lbf_win::input::send_paste();
             }
+            // Take Ctrl+V again for the next item; if another program took it meanwhile, end instead of hanging.
+            TIMER_NEXT if self.queue.is_active() && !self.take_paste_key(w) => self.stop_queue(w),
             _ => {}
         }
     }
@@ -856,6 +1006,7 @@ impl Handler for App {
         if self.exiting {
             self.save();
             hotkey::unregister(w.hwnd, HOTKEY_ID);
+            self.stop_queue(w);
             self.tray = None;
             true
         } else {

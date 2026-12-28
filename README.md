@@ -15,6 +15,9 @@
 - **Snippets:** texts you paste often, listed first when they match; Ctrl+S keeps the selected item as one, the tray
   menu opens them for editing (`snippets.toml`). `{date}`, `{time}` and `{datetime}` are filled in when pasted
   (Solar Hijri dates in Persian).
+- **Several at once:** mark items with **Insert** in the order you want them. **Enter** pastes them joined, a line each
+  (files as one list); **Ctrl+Enter** pastes them **one by one** — each **Ctrl+V** gives the next, ideal for filling in
+  forms. It ends after the last item, when you copy something new, or from the tray menu.
 - A **preview** of the selection below the list: the whole text, or the picture.
 - **Private by design:** respects the “don't record this” markers that password managers and Windows set, ignores KeePass/1Password/Bitwarden/… by default, can be paused from the tray, never touches the network.
 - Runs quietly in the notification area (~2 MB of memory). Optional **Start with Windows**.
@@ -38,6 +41,6 @@ max_images = 30
 ignore_apps = ["keepass.exe", "keepassxc.exe", "1password.exe", "bitwarden.exe"]
 ```
 
-Planned: merge items, sequential paste, encrypted folder sync.
+Planned: encrypted folder sync.
 
 MIT License.

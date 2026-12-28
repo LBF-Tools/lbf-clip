@@ -6,6 +6,7 @@
 #![windows_subsystem = "windows"]
 
 mod gui;
+mod queue;
 mod settings;
 mod snippets;
 mod store;
