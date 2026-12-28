@@ -1,0 +1,8 @@
+{
+  "name": "LBF Clip",
+  "exe": "lbfclip",
+  "package": "lbf-clip",
+  "shellextPackage": "",
+  "shellextDll": "",
+  "wingetId": "LBF-Tools.Clip"
+}
