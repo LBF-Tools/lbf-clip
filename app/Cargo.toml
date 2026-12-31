@@ -34,3 +34,4 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gd
 lbf-build = { workspace = true }
 
 [dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }

@@ -95,7 +95,16 @@ pub fn apply(t: Transform, s: &str) -> Option<String> {
             lines(s).into_iter().filter(|l| seen.insert(*l)).collect::<Vec<_>>().join("\r\n")
         }
         Transform::UrlEncode => {
-            s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+            let mut out = String::with_capacity(s.len() * 2);
+            for b in s.bytes() {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    out.push(b as char);
+                } else {
+                    out.push('%');
+                    out.extend([b >> 4, b & 15].map(|d| b"0123456789ABCDEF"[d as usize] as char));
+                }
+            }
+            out
         }
         Transform::UrlDecode => {
             let b = s.as_bytes();

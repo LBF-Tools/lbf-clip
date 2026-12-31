@@ -5,43 +5,106 @@
 //! records (kind, pinned, id, time, payload). Images are stored as deflated CF_DIB.
 //! Written atomically (temp file + rename).
 
-use std::io::{self, Read, Write};
-use std::path::Path;
+use std::borrow::Cow;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"LBFC";
 const VERSION: u32 = 1;
 /// Images bigger than this (raw DIB) are not kept.
 pub const MAX_IMAGE_BYTES: usize = 64 << 20;
+/// Longer texts are not kept: the whole history is in memory and written after each copy.
+pub const MAX_TEXT_BYTES: usize = 16 << 20;
+/// Only the start of a very long text is searched, or each key typed would take a noticeable time.
+const SEARCHED_BYTES: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
     Text(String),
     Files(Vec<String>),
-    /// Raw `CF_DIB` bytes (BITMAPINFOHEADER + pixels).
+    /// `CF_DIB` (BITMAPINFOHEADER + pixels), kept deflated: a screenshot of a 4K screen takes 33 MB otherwise.
     Image {
         width: u32,
         height: u32,
-        dib: Vec<u8>,
+        raw_len: u32,
+        packed: Vec<u8>,
     },
 }
 
+/// Where the pixels of a CF_DIB are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DibLayout {
+    pub width: i32,
+    pub height: i32,
+    /// Start and end of the pixels.
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Reads a CF_DIB header. None when the picture is damaged or shorter than its header says: Windows would read memory
+/// that is not ours when drawing it.
+pub fn dib_layout(dib: &[u8]) -> Option<DibLayout> {
+    let u32_at = |o: usize| dib.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let header = u32_at(0)? as usize;
+    let (width, height) = (u32_at(4)? as i32, (u32_at(8)? as i32).checked_abs()?);
+    let bits = u16::from_le_bytes([*dib.get(14)?, *dib.get(15)?]) as usize;
+    let (compression, image_size, used) = (u32_at(16)?, u32_at(20)? as usize, u32_at(32)? as usize);
+    if header < 40 || width <= 0 || height <= 0 || !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32) || used > 256 {
+        return None;
+    }
+    let masks = match compression {
+        3 if header == 40 => 12,
+        6 if header == 40 => 16,
+        _ => 0,
+    };
+    let palette = if used > 0 {
+        used * 4
+    } else if bits <= 8 {
+        (1 << bits) * 4
+    } else {
+        0
+    };
+    let start = header.checked_add(masks + palette)?;
+    let size = match compression {
+        0 | 3 | 6 => (width as usize * bits).div_ceil(32).checked_mul(4)?.checked_mul(height as usize)?,
+        _ if image_size > 0 => image_size,
+        _ => return None,
+    };
+    let end = start.checked_add(size)?;
+    (end <= dib.len()).then_some(DibLayout { width, height, start, end })
+}
+
 impl Content {
-    /// Width/height from a CF_DIB header.
-    pub fn image_from_dib(dib: Vec<u8>) -> Option<Content> {
-        if dib.len() < 40 || dib.len() > MAX_IMAGE_BYTES {
+    /// None for texts that are too long to keep.
+    pub fn text(t: String) -> Option<Content> {
+        (t.len() <= MAX_TEXT_BYTES).then_some(Content::Text(t))
+    }
+
+    /// A picture from the clipboard; None when it is damaged or too large.
+    pub fn image_from_dib(dib: &[u8]) -> Option<Content> {
+        let l = dib_layout(dib)?;
+        if l.end > MAX_IMAGE_BYTES {
             return None;
         }
-        let w = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]).unsigned_abs();
-        let h = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]).unsigned_abs();
-        Some(Content::Image { width: w, height: h, dib })
+        // Without what follows the pixels (memory blocks are rounded up), so that the same picture is recognised again.
+        let packed = miniz_oxide::deflate::compress_to_vec(&dib[..l.end], 3);
+        Some(Content::Image { width: l.width as u32, height: l.height as u32, raw_len: l.end as u32, packed })
+    }
+
+    /// The CF_DIB of a picture.
+    pub fn dib(&self) -> Option<Vec<u8>> {
+        match self {
+            Content::Image { raw_len, packed, .. } => miniz_oxide::inflate::decompress_to_vec_with_limit(packed, (*raw_len as usize).min(MAX_IMAGE_BYTES)).ok(),
+            _ => None,
+        }
     }
 
     /// Text used for searching.
-    pub fn search_text(&self) -> String {
+    pub fn search_text(&self) -> Cow<'_, str> {
         match self {
-            Content::Text(t) => t.clone(),
-            Content::Files(f) => f.join(" "),
-            Content::Image { width, height, .. } => format!("image {width}x{height}"),
+            Content::Text(t) => Cow::Borrowed(&t[..t.floor_char_boundary(SEARCHED_BYTES)]),
+            Content::Files(f) => Cow::Owned(f.join(" ")),
+            Content::Image { width, height, .. } => Cow::Owned(format!("image {width}x{height}")),
         }
     }
 }
@@ -79,7 +142,7 @@ impl History {
         true
     }
 
-    fn trim(&mut self, max_items: usize, max_images: usize) {
+    pub fn trim(&mut self, max_items: usize, max_images: usize) {
         let mut images = 0usize;
         let mut kept = 0usize;
         self.items.retain(|i| {
@@ -148,11 +211,11 @@ impl History {
                         put_bytes(&mut buf, s.as_bytes());
                     }
                 }
-                Content::Image { width, height, dib } => {
+                Content::Image { width, height, raw_len, packed } => {
                     buf.extend_from_slice(&width.to_le_bytes());
                     buf.extend_from_slice(&height.to_le_bytes());
-                    buf.extend_from_slice(&(dib.len() as u32).to_le_bytes());
-                    put_bytes(&mut buf, &miniz_oxide::deflate::compress_to_vec(dib, 3));
+                    buf.extend_from_slice(&raw_len.to_le_bytes());
+                    put_bytes(&mut buf, packed);
                 }
             }
         }
@@ -160,27 +223,67 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("tmp");
-        std::fs::File::create(&tmp)?.write_all(&buf)?;
-        std::fs::rename(tmp, path)
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(&buf)?;
+            // On the drive before it replaces the old file, so a power cut cannot leave an empty history.
+            f.sync_all()
+        });
+        let done = written.and_then(|()| std::fs::rename(&tmp, path));
+        if done.is_err() {
+            // It holds what was copied; nobody would look for it there.
+            let _ = std::fs::remove_file(&tmp);
+        }
+        done
     }
 
-    pub fn load(path: &Path) -> History {
-        let mut data = Vec::new();
-        let ok = std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut data)).is_ok();
-        if !ok || data.len() < 8 || &data[..4] != MAGIC {
-            return History::default();
-        }
-        let mut r = Reader { d: &data, p: 8 };
+    /// Reads the history. A missing file is an empty history; a file that cannot be read (in use, no access) is an error, so
+    /// that it is not replaced by an empty one. A damaged file gives what can still be read, and is kept as `….broken`.
+    pub fn load(path: &Path) -> io::Result<History> {
+        let data = match std::fs::read(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(History::default()),
+            Err(e) => return Err(e),
+        };
         let mut items = Vec::new();
-        while r.p < data.len() {
-            match r.item() {
-                Some(i) => items.push(i),
-                None => break, // truncated tail: keep what we could read
+        let mut damaged = data.len() < 8 || &data[..4] != MAGIC || data[4..8] != VERSION.to_le_bytes();
+        if !damaged {
+            let mut r = Reader { d: &data, p: 8 };
+            while r.p < data.len() {
+                match r.item() {
+                    Some(Some(i)) => items.push(i),
+                    // This one is unusable, but where the next one starts is known.
+                    Some(None) => damaged = true,
+                    None => {
+                        damaged = true;
+                        break;
+                    }
+                }
             }
         }
+        if damaged {
+            let _ = std::fs::write(broken_copy(path), &data);
+        }
         let next_id = items.iter().map(|i| i.id).max().unwrap_or(0);
-        History { items, next_id }
+        Ok(History { items, next_id })
     }
+
+    /// Adds the items of `older` below ours (the file could only be read later).
+    pub fn append(&mut self, older: History) {
+        for mut i in older.items {
+            if let Some(same) = self.items.iter_mut().find(|x| x.content == i.content) {
+                same.pinned |= i.pinned;
+                continue;
+            }
+            self.next_id += 1;
+            i.id = self.next_id;
+            self.items.push(i);
+        }
+    }
+}
+
+/// Where the copy of a damaged history is kept.
+pub fn broken_copy(path: &Path) -> PathBuf {
+    path.with_extension("lbfclip.broken")
 }
 
 fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) {
@@ -212,32 +315,29 @@ impl Reader<'_> {
         let n = self.u32()? as usize;
         self.take(n).map(<[u8]>::to_vec)
     }
-    fn item(&mut self) -> Option<Item> {
+    /// None: the file ends too early or makes no sense from here on. Some(None): an item that cannot be used.
+    fn item(&mut self) -> Option<Option<Item>> {
         let kind = self.u8()?;
         let pinned = self.u8()? != 0;
         let id = self.u64()?;
         let time = self.u64()?;
         let content = match kind {
-            0 => Content::Text(String::from_utf8(self.bytes()?).ok()?),
+            0 => String::from_utf8(self.bytes()?).ok().map(Content::Text),
             1 => {
                 let n = self.u32()? as usize;
                 let mut v = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
-                    v.push(String::from_utf8(self.bytes()?).ok()?);
+                    v.push(String::from_utf8(self.bytes()?).ok());
                 }
-                Content::Files(v)
+                v.into_iter().collect::<Option<Vec<String>>>().filter(|v| !v.is_empty()).map(Content::Files)
             }
             2 => {
-                let width = self.u32()?;
-                let height = self.u32()?;
-                let raw_len = self.u32()? as usize;
-                let comp = self.bytes()?;
-                let dib = miniz_oxide::inflate::decompress_to_vec_with_limit(&comp, raw_len.min(MAX_IMAGE_BYTES)).ok()?;
-                Content::Image { width, height, dib }
+                let (width, height, raw_len) = (self.u32()?, self.u32()?, self.u32()?);
+                Some(Content::Image { width, height, raw_len, packed: self.bytes()? })
             }
             _ => return None,
         };
-        Some(Item { id, time, pinned, content })
+        Some(content.map(|content| Item { id, time, pinned, content }))
     }
 }
 
@@ -281,24 +381,143 @@ mod tests {
         let mut h = History::default();
         h.add(text("سلام دنیا"), 1, 100, 10);
         h.add(Content::Files(vec![r"C:\a b\x.txt".into(), r"D:\y".into()]), 2, 100, 10);
-        let mut dib = vec![0u8; 40 + 16];
-        dib[4] = 2;
-        dib[8] = 2;
-        h.add(Content::image_from_dib(dib).unwrap(), 3, 100, 10);
+        let dib = picture(2, 2);
+        h.add(Content::image_from_dib(&dib).unwrap(), 3, 100, 10);
         h.toggle_pin(h.items[1].id);
         let path = std::env::temp_dir().join(format!("lbfclip-test-{}.lbfclip", std::process::id()));
         h.save(&path).unwrap();
-        let back = History::load(&path);
+        let back = History::load(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(back.items, h.items);
+        assert_eq!(back.items[0].content.dib().unwrap(), dib);
+    }
+
+    /// An empty folder of our own.
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lbfclip-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A black 32-bit picture.
+    fn picture(w: u32, h: u32) -> Vec<u8> {
+        let mut d = Vec::new();
+        for v in [40, w, h, 1 | (32 << 16), 0, 0, 0, 0, 0, 0] {
+            d.extend_from_slice(&u32::to_le_bytes(v));
+        }
+        d.resize(40 + (w * h * 4) as usize, 0);
+        d
     }
 
     #[test]
-    fn corrupt_file_is_tolerated() {
-        let path = std::env::temp_dir().join(format!("lbfclip-bad-{}.lbfclip", std::process::id()));
+    fn a_truncated_file_is_tolerated_and_kept() {
+        let d = folder("cut");
+        let path = d.join("history.lbfclip");
         std::fs::write(&path, b"LBFC\x01\x00\x00\x00\x00\x01\x02").unwrap();
-        assert!(History::load(&path).items.is_empty());
-        let _ = std::fs::remove_file(&path);
+        assert!(History::load(&path).unwrap().items.is_empty());
+        assert!(broken_copy(&path).exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn one_damaged_item_does_not_lose_the_others() {
+        let d = folder("damaged");
+        let path = d.join("history.lbfclip");
+        let mut h = History::default();
+        for t in ["one", "XYZ", "three"] {
+            h.add(text(t), 1, 10, 10);
+        }
+        h.save(&path).unwrap();
+        let mut b = std::fs::read(&path).unwrap();
+        let at = b.windows(3).position(|w| w == b"XYZ").unwrap();
+        b[at] = 0xFF;
+        // An empty file list made the popup crash each time.
+        b.extend_from_slice(&[1, 0]);
+        b.extend_from_slice(&[0; 20]);
+        std::fs::write(&path, &b).unwrap();
+        let back = History::load(&path).unwrap();
+        assert_eq!(back.items.iter().map(|i| i.content.clone()).collect::<Vec<_>>(), [text("three"), text("one")]);
+        assert_eq!(std::fs::read(broken_copy(&path)).unwrap(), b);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_file_in_use_is_not_an_empty_history() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = folder("inuse");
+        let path = d.join("history.lbfclip");
+        assert!(History::load(&path).unwrap().items.is_empty(), "no file yet");
+        let mut h = History::default();
+        h.add(text("old"), 1, 10, 10);
+        h.add(text("both"), 1, 10, 10);
+        h.toggle_pin(2);
+        h.save(&path).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(History::load(&path).is_err());
+        let mut now = History::default();
+        now.add(text("both"), 5, 10, 10);
+        now.add(text("new"), 6, 10, 10);
+        assert!(now.save(&path).is_err());
+        assert!(!path.with_extension("tmp").exists(), "nothing copied stays behind");
+        drop(lock);
+        now.append(History::load(&path).unwrap());
+        assert_eq!(
+            now.items.iter().map(|i| (i.content.clone(), i.pinned)).collect::<Vec<_>>(),
+            [(text("new"), false), (text("both"), true), (text("old"), false)]
+        );
+        let mut ids: Vec<u64> = now.items.iter().map(|i| i.id).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn removed_items_are_gone_from_the_file() {
+        let d = folder("gone");
+        let path = d.join("history.lbfclip");
+        let mut h = History::default();
+        h.add(text("my secret"), 1, 10, 10);
+        h.add(text("keep"), 1, 10, 10);
+        h.toggle_pin(2);
+        h.save(&path).unwrap();
+        h.clear_unpinned();
+        h.save(&path).unwrap();
+        let b = std::fs::read(&path).unwrap();
+        assert!(!b.windows(9).any(|w| w == b"my secret") && b.windows(4).any(|w| w == b"keep"));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pictures() {
+        let p = picture(3, 2);
+        let l = dib_layout(&p).unwrap();
+        assert_eq!((l.width, l.height, l.start, l.end), (3, 2, 40, 64));
+        // The same picture in a larger block of memory is the same picture.
+        let mut longer = p.clone();
+        longer.resize(p.len() + 8, 7);
+        assert_eq!(Content::image_from_dib(&p), Content::image_from_dib(&longer));
+        // Shorter than the header says, or nonsense.
+        assert!(Content::image_from_dib(&p[..p.len() - 1]).is_none());
+        for (at, v) in [(0, 12u32), (4, 0), (4, u32::MAX), (8, i32::MIN as u32), (8, 0x7FFF_FFFF), (32, u32::MAX)] {
+            let mut bad = p.clone();
+            bad[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            assert!(Content::image_from_dib(&bad).is_none(), "{at} {v}");
+        }
+        assert!(Content::image_from_dib(&[]).is_none());
+        // Top-down pictures have a negative height.
+        let mut down = p.clone();
+        down[8..12].copy_from_slice(&(-2i32).to_le_bytes());
+        assert_eq!(dib_layout(&down).unwrap().height, 2);
+    }
+
+    #[test]
+    fn very_long_texts() {
+        assert!(Content::text("x".repeat(MAX_TEXT_BYTES + 1)).is_none());
+        // Cut between letters, not inside one.
+        let t = Content::text("س".repeat(SEARCHED_BYTES)).unwrap();
+        assert!(t.search_text().chars().all(|c| c == 'س'));
     }
 }
 
@@ -327,7 +546,7 @@ mod seed {
         }
         let now = 1_766_500_000;
         h.add(Content::Files(vec![r"C:\Reports\Q4 summary.pdf".into(), r"C:\Reports\budget.xlsx".into()]), now - 7200, 100, 10);
-        h.add(Content::image_from_dib(dib).unwrap(), now - 3600, 100, 10);
+        h.add(Content::image_from_dib(&dib).unwrap(), now - 3600, 100, 10);
         h.add(Content::Text(r#"{"name":"LBF Clip","version":"0.2","features":["snippets","transforms"]}"#.into()), now - 600, 100, 10);
         h.add(Content::Text("جلسهٔ هفتهٔ بعد سه‌شنبه ساعت ۱۰ در دفتر شیراز است.\nلطفاً گزارش را بفرستید.".into()), now - 120, 100, 10);
         h.add(Content::Text("  the quick brown fox\n  jumps over the lazy dog  ".into()), now - 30, 100, 10);

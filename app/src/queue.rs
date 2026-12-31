@@ -68,7 +68,7 @@ mod tests {
         let f = |p: &str| Content::Files(vec![p.into()]);
         assert_eq!(joined(&[f("C:\\a"), f("C:\\b")]), Some(Content::Files(vec!["C:\\a".into(), "C:\\b".into()])));
         assert_eq!(joined(&[f("C:\\a"), text("x")]), Some(text("C:\\a\r\nx")));
-        let picture = Content::Image { width: 1, height: 1, dib: vec![0; 44] };
+        let picture = Content::Image { width: 1, height: 1, raw_len: 44, packed: vec![] };
         assert_eq!(joined(&[text("x"), picture]), None);
         assert_eq!(joined(&[]), None);
     }

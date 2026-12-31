@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! LBF Clip — fast, private clipboard history for Windows.
 //!
-//! Runs in the notification area. A global hotkey (default Win+Shift+V) opens a
+//! Runs in the notification area. A global hotkey (default Win+Alt+V) opens a
 //! searchable popup; Enter pastes the selected item into the window you came from.
 #![windows_subsystem = "windows"]
 
