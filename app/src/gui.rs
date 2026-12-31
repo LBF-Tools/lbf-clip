@@ -215,8 +215,19 @@ fn draw_dib(dc: windows::Win32::Graphics::Gdi::HDC, dib: &[u8], r: windows::Win3
     let (x, y) = (r.left + (r.right - r.left - dw) / 2, r.top + (r.bottom - r.top - dh) / 2);
     // SAFETY: the header and pixel pointers lie inside `dib`, which outlives the call.
     unsafe {
-        SetStretchBltMode(dc, HALFTONE);
-        StretchDIBits(dc, x, y, dw, dh, 0, 0, w, h, Some(dib[off..].as_ptr() as *const _), dib.as_ptr() as *const BITMAPINFO, DIB_RGB_COLORS, SRCCOPY);
+        // Drawn on the side first: `StretchDIBits` shows a mirror image in windows of right-to-left languages.
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, dw.max(1), dh.max(1));
+        ReleaseDC(None, screen);
+        let old = SelectObject(mem, HGDIOBJ(bmp.0));
+        SetStretchBltMode(mem, HALFTONE);
+        StretchDIBits(mem, 0, 0, dw, dh, 0, 0, w, h, Some(dib[off..].as_ptr() as *const _), dib.as_ptr() as *const BITMAPINFO, DIB_RGB_COLORS, SRCCOPY);
+        lbf_ui::picture::keep(dc);
+        let _ = BitBlt(dc, x, y, dw, dh, Some(mem), 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
     }
 }
 

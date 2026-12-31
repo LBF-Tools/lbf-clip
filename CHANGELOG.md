@@ -2,6 +2,7 @@
 
 ## 0.4.0 — unreleased
 
+- Persian UI: the picture preview was a mirror image.
 - Several items at once: Insert marks rows (numbered in the order marked). Enter pastes them joined (texts and paths a
   line each, file lists as one list), Ctrl+Enter — or Enter when a picture is among them — one by one: Ctrl+V is taken
   with RegisterHotKey only while items are waiting (no keyboard hook) and passed on after the next item is on the
