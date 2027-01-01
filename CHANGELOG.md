@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 — unreleased
+## 0.4.0 — 2027-01-01
 
 - Persian UI: the picture preview was a mirror image.
 - Several items at once: Insert marks rows (numbered in the order marked). Enter pastes them joined (texts and paths a
