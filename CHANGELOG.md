@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.1 — unreleased
+## 0.4.1 — 2027-01-01
 
 - **The history is encrypted with your Windows account.** An existing history is encrypted at the first start, and so are copies of
   damaged files. Other accounts, backups and a stolen drive no longer give it away; programs that you run still could.
