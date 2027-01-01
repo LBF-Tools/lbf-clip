@@ -4,13 +4,19 @@
 //! File: `%LOCALAPPDATA%\LBF\clip\history.lbfclip` — magic `LBFC`, version, then
 //! records (kind, pinned, id, time, payload). Images are stored as deflated CF_DIB.
 //! Written atomically (temp file + rename).
+//!
+//! Version 2 is version 1 with everything after the version number encrypted with the Windows account (`lbf_win::protect`).
+//! Portable copies stay with version 1, because only the same account on the same PC can read version 2.
 
+use lbf_win::protect::{self, OpenError};
 use std::borrow::Cow;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"LBFC";
 const VERSION: u32 = 1;
+const VERSION_SEALED: u32 = 2;
+const PURPOSE: &str = "LBF Clip history";
 /// Images bigger than this (raw DIB) are not kept.
 pub const MAX_IMAGE_BYTES: usize = 64 << 20;
 /// Longer texts are not kept: the whole history is in memory and written after each copy.
@@ -123,6 +129,10 @@ pub struct Item {
 pub struct History {
     pub items: Vec<Item>,
     next_id: u64,
+    /// The file is not encrypted although it should be: save it soon.
+    pub plain: bool,
+    /// The file belongs to another account or PC, or is damaged beyond reading. It is kept as `….broken`.
+    pub locked: bool,
 }
 
 impl History {
@@ -189,10 +199,9 @@ impl History {
 
     // ---- persistence -------------------------------------------------------
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    /// With `seal`, encrypted with the Windows account.
+    pub fn save(&mut self, path: &Path, seal: bool) -> io::Result<()> {
         let mut buf = Vec::new();
-        buf.extend_from_slice(MAGIC);
-        buf.extend_from_slice(&VERSION.to_le_bytes());
         for it in &self.items {
             let kind = match it.content {
                 Content::Text(_) => 0u8,
@@ -219,36 +228,44 @@ impl History {
                 }
             }
         }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        let written = std::fs::File::create(&tmp).and_then(|mut f| {
-            f.write_all(&buf)?;
-            // On the drive before it replaces the old file, so a power cut cannot leave an empty history.
-            f.sync_all()
-        });
-        let done = written.and_then(|()| std::fs::rename(&tmp, path));
-        if done.is_err() {
-            // It holds what was copied; nobody would look for it there.
-            let _ = std::fs::remove_file(&tmp);
-        }
-        done
+        write_file(path, buf, seal)?;
+        self.plain = false;
+        Ok(())
     }
 
     /// Reads the history. A missing file is an empty history; a file that cannot be read (in use, no access) is an error, so
     /// that it is not replaced by an empty one. A damaged file gives what can still be read, and is kept as `….broken`.
-    pub fn load(path: &Path) -> io::Result<History> {
+    /// With `seal`, files of older versions that are not encrypted are reported as `plain`, and the kept copy is encrypted.
+    pub fn load(path: &Path, seal: bool) -> io::Result<History> {
         let data = match std::fs::read(path) {
             Ok(d) => d,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(History::default()),
             Err(e) => return Err(e),
         };
         let mut items = Vec::new();
-        let mut damaged = data.len() < 8 || &data[..4] != MAGIC || data[4..8] != VERSION.to_le_bytes();
+        let broken = broken_copy(path);
+        if seal
+            && let Ok(b) = std::fs::read(&broken)
+            && version(&b) != Some(VERSION_SEALED)
+        {
+            // A copy from a time when nothing was encrypted.
+            let _ = write_file(&broken, b.get(8..).unwrap_or(&b).to_vec(), true);
+        }
+        let (records, mut damaged) = match version(&data) {
+            Some(VERSION) => (Cow::Borrowed(&data[8..]), false),
+            Some(VERSION_SEALED) => match protect::open(PURPOSE, &data[8..]) {
+                Ok(d) => (Cow::Owned(d), false),
+                Err(OpenError::NotOurs) => {
+                    std::fs::write(&broken, &data)?;
+                    return Ok(History { locked: true, ..Default::default() });
+                }
+                Err(OpenError::Failed(e)) => return Err(io::Error::other(e.message())),
+            },
+            _ => (Cow::Borrowed(&data[..0]), true),
+        };
         if !damaged {
-            let mut r = Reader { d: &data, p: 8 };
-            while r.p < data.len() {
+            let mut r = Reader { d: &records, p: 0 };
+            while r.p < records.len() {
                 match r.item() {
                     Some(Some(i)) => items.push(i),
                     // This one is unusable, but where the next one starts is known.
@@ -260,11 +277,12 @@ impl History {
                 }
             }
         }
+        let plain = seal && version(&data) != Some(VERSION_SEALED);
         if damaged {
-            let _ = std::fs::write(broken_copy(path), &data);
+            let _ = if plain { write_file(&broken, data.get(8..).unwrap_or(&data).to_vec(), true) } else { std::fs::write(&broken, &data) };
         }
         let next_id = items.iter().map(|i| i.id).max().unwrap_or(0);
-        Ok(History { items, next_id })
+        Ok(History { items, next_id, plain, locked: false })
     }
 
     /// Adds the items of `older` below ours (the file could only be read later).
@@ -279,6 +297,34 @@ impl History {
             self.items.push(i);
         }
     }
+}
+
+fn version(file: &[u8]) -> Option<u32> {
+    let (head, _) = file.split_first_chunk::<8>()?;
+    (&head[..4] == MAGIC).then(|| u32::from_le_bytes([head[4], head[5], head[6], head[7]]))
+}
+
+/// Writes a history file with these records. It is complete or the old one stays.
+fn write_file(path: &Path, records: Vec<u8>, seal: bool) -> io::Result<()> {
+    let (version, body) =
+        if seal { (VERSION_SEALED, protect::seal(PURPOSE, &records).map_err(|e| io::Error::other(e.message()))?) } else { (VERSION, records) };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(MAGIC)?;
+        f.write_all(&version.to_le_bytes())?;
+        f.write_all(&body)?;
+        // On the drive before it replaces the old file, so a power cut cannot leave an empty history.
+        f.sync_all()
+    });
+    let done = written.and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        // It holds what was copied; nobody would look for it there.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// Where the copy of a damaged history is kept.
@@ -385,8 +431,8 @@ mod tests {
         h.add(Content::image_from_dib(&dib).unwrap(), 3, 100, 10);
         h.toggle_pin(h.items[1].id);
         let path = std::env::temp_dir().join(format!("lbfclip-test-{}.lbfclip", std::process::id()));
-        h.save(&path).unwrap();
-        let back = History::load(&path).unwrap();
+        h.save(&path, false).unwrap();
+        let back = History::load(&path, false).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(back.items, h.items);
         assert_eq!(back.items[0].content.dib().unwrap(), dib);
@@ -415,7 +461,7 @@ mod tests {
         let d = folder("cut");
         let path = d.join("history.lbfclip");
         std::fs::write(&path, b"LBFC\x01\x00\x00\x00\x00\x01\x02").unwrap();
-        assert!(History::load(&path).unwrap().items.is_empty());
+        assert!(History::load(&path, false).unwrap().items.is_empty());
         assert!(broken_copy(&path).exists());
         let _ = std::fs::remove_dir_all(d);
     }
@@ -428,7 +474,7 @@ mod tests {
         for t in ["one", "XYZ", "three"] {
             h.add(text(t), 1, 10, 10);
         }
-        h.save(&path).unwrap();
+        h.save(&path, false).unwrap();
         let mut b = std::fs::read(&path).unwrap();
         let at = b.windows(3).position(|w| w == b"XYZ").unwrap();
         b[at] = 0xFF;
@@ -436,7 +482,7 @@ mod tests {
         b.extend_from_slice(&[1, 0]);
         b.extend_from_slice(&[0; 20]);
         std::fs::write(&path, &b).unwrap();
-        let back = History::load(&path).unwrap();
+        let back = History::load(&path, false).unwrap();
         assert_eq!(back.items.iter().map(|i| i.content.clone()).collect::<Vec<_>>(), [text("three"), text("one")]);
         assert_eq!(std::fs::read(broken_copy(&path)).unwrap(), b);
         let _ = std::fs::remove_dir_all(d);
@@ -447,21 +493,21 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let d = folder("inuse");
         let path = d.join("history.lbfclip");
-        assert!(History::load(&path).unwrap().items.is_empty(), "no file yet");
+        assert!(History::load(&path, false).unwrap().items.is_empty(), "no file yet");
         let mut h = History::default();
         h.add(text("old"), 1, 10, 10);
         h.add(text("both"), 1, 10, 10);
         h.toggle_pin(2);
-        h.save(&path).unwrap();
+        h.save(&path, false).unwrap();
         let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        assert!(History::load(&path).is_err());
+        assert!(History::load(&path, false).is_err());
         let mut now = History::default();
         now.add(text("both"), 5, 10, 10);
         now.add(text("new"), 6, 10, 10);
-        assert!(now.save(&path).is_err());
+        assert!(now.save(&path, false).is_err());
         assert!(!path.with_extension("tmp").exists(), "nothing copied stays behind");
         drop(lock);
-        now.append(History::load(&path).unwrap());
+        now.append(History::load(&path, false).unwrap());
         assert_eq!(
             now.items.iter().map(|i| (i.content.clone(), i.pinned)).collect::<Vec<_>>(),
             [(text("new"), false), (text("both"), true), (text("old"), false)]
@@ -480,12 +526,84 @@ mod tests {
         h.add(text("my secret"), 1, 10, 10);
         h.add(text("keep"), 1, 10, 10);
         h.toggle_pin(2);
-        h.save(&path).unwrap();
+        h.save(&path, false).unwrap();
         h.clear_unpinned();
-        h.save(&path).unwrap();
+        h.save(&path, false).unwrap();
         let b = std::fs::read(&path).unwrap();
         assert!(!b.windows(9).any(|w| w == b"my secret") && b.windows(4).any(|w| w == b"keep"));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn an_encrypted_history_is_unreadable_for_others() {
+        let d = folder("sealed");
+        let path = d.join("history.lbfclip");
+        let has = |p: &Path, s: &str| std::fs::read(p).unwrap().windows(s.len()).any(|w| w == s.as_bytes());
+        let mut h = History::default();
+        h.add(text("my secret"), 1, 10, 10);
+        h.add(Content::Files(vec![r"C:\secret plans.txt".into()]), 2, 10, 10);
+        h.add(Content::image_from_dib(&picture(4, 4)).unwrap(), 3, 10, 10);
+        // From an older version: read, and encrypted when it is saved.
+        h.save(&path, false).unwrap();
+        assert!(has(&path, "secret"));
+        let mut old = History::load(&path, true).unwrap();
+        assert!(old.plain && old.items == h.items);
+        old.save(&path, true).unwrap();
+        assert!(!has(&path, "secret") && !old.plain);
+        let back = History::load(&path, true).unwrap();
+        assert!(back.items == h.items && !back.plain && !back.locked);
+        // A portable copy reads it too (same account), and a damaged or foreign one is kept, not replaced.
+        assert_eq!(History::load(&path, false).unwrap().items, h.items);
+        assert!(!broken_copy(&path).exists());
+        let mut b = std::fs::read(&path).unwrap();
+        *b.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &b).unwrap();
+        let lost = History::load(&path, true).unwrap();
+        assert!(lost.locked && lost.items.is_empty());
+        assert_eq!(std::fs::read(broken_copy(&path)).unwrap(), b);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn copies_of_damaged_files_are_encrypted_too() {
+        let d = folder("sealedcopy");
+        let path = d.join("history.lbfclip");
+        let plain = |p: &Path| std::fs::read(p).unwrap().windows(6).any(|w| w == b"secret");
+        let mut h = History::default();
+        h.add(text("secret one"), 1, 10, 10);
+        h.save(&path, false).unwrap();
+        let mut b = std::fs::read(&path).unwrap();
+        b.extend_from_slice(&[9, 9, 9]);
+        std::fs::write(&path, &b).unwrap();
+        let back = History::load(&path, true).unwrap();
+        assert!(back.items.len() == 1 && back.plain && broken_copy(&path).exists() && !plain(&broken_copy(&path)));
+        // One that an older version left behind.
+        std::fs::write(broken_copy(&path), &b).unwrap();
+        History::load(&path, true).unwrap();
+        assert!(!plain(&broken_copy(&path)));
+        std::fs::rename(broken_copy(&path), &path).unwrap();
+        assert_eq!(History::load(&path, true).unwrap().items, h.items, "it can be used again");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// `cargo test --release speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn speed() {
+        let d = folder("speed");
+        let mut h = History::default();
+        for i in 0..30u32 {
+            let noise: Vec<u8> = (0..3_000_000u32).map(|x| (x.wrapping_mul(2_654_435_761) ^ i) as u8).collect();
+            h.items.push(Item { id: i.into(), time: 0, pinned: false, content: Content::Image { width: 1, height: 1, raw_len: 1, packed: noise } });
+        }
+        for seal in [false, true] {
+            let t = std::time::Instant::now();
+            h.save(&d.join("x"), seal).unwrap();
+            let saved = t.elapsed();
+            History::load(&d.join("x"), seal).unwrap();
+            println!("90 MB, encrypted {seal}: saved in {saved:?}, loaded in {:?}", t.elapsed() - saved);
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -550,6 +668,6 @@ mod seed {
         h.add(Content::Text(r#"{"name":"LBF Clip","version":"0.2","features":["snippets","transforms"]}"#.into()), now - 600, 100, 10);
         h.add(Content::Text("جلسهٔ هفتهٔ بعد سه‌شنبه ساعت ۱۰ در دفتر شیراز است.\nلطفاً گزارش را بفرستید.".into()), now - 120, 100, 10);
         h.add(Content::Text("  the quick brown fox\n  jumps over the lazy dog  ".into()), now - 30, 100, 10);
-        h.save(&path).unwrap();
+        h.save(&path, false).unwrap();
     }
 }

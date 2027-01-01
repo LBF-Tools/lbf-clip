@@ -37,8 +37,10 @@
 
 ## Data
 
-History: `%LOCALAPPDATA%\LBF\clip\history.lbfclip` (compact binary file; images deflated). It is **not encrypted**: whoever
-can read your user folder can read it. It keeps the last 500 items, at most 30 of them pictures; texts over 16 MB and pictures
+History: `%LOCALAPPDATA%\LBF\clip\history.lbfclip` (compact binary file; images deflated). It is **encrypted with your
+Windows account**: other accounts, backups and a stolen drive do not give it away, but programs that you run could read it.
+Only the same account on the same PC can open it, so a **portable copy does not encrypt** its history: it has to work on other
+PCs. Snippets and settings are plain text files. It keeps the last 500 items, at most 30 of them pictures; texts over 16 MB and pictures
 over 64 MB (uncompressed) are not kept. Deleted and cleared items are removed from the file; *Clear history* keeps pinned items.
 If the file is ever damaged, what can be read is kept and a copy is saved as `history.lbfclip.broken` until you clear the
 history.

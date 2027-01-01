@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1 — unreleased
+
+- **The history is encrypted with your Windows account.** An existing history is encrypted at the first start, and so are copies of
+  damaged files. Other accounts, backups and a stolen drive no longer give it away; programs that you run still could.
+- Portable copies do not encrypt, because only the same account on the same PC could open the history again.
+- A history that cannot be opened (from another account or PC, or damaged) is kept as `history.lbfclip.broken`, and LBF Clip says so.
+- Good to know: version 0.4.0 cannot read the encrypted history.
+
 ## 0.4.0 — 2027-01-01
 
 - Persian UI: the picture preview was a mirror image.

@@ -123,7 +123,7 @@ impl App {
     fn new(paths: AppPaths, common: CommonSettings, background: bool) -> App {
         let settings: Settings = cfg::load(&paths.settings_file());
         let settings_damaged = crate::settings::damaged(&paths.settings_file());
-        let (history, unread) = match History::load(&paths.data_dir.join("history.lbfclip")) {
+        let (history, unread) = match History::load(&paths.data_dir.join("history.lbfclip"), !paths.portable) {
             Ok(h) => (h, false),
             Err(_) => (History::default(), true),
         };
@@ -379,8 +379,9 @@ impl App {
     /// The history file was in use when we started: takes in what is in it before it is replaced.
     fn read_late(&mut self) -> bool {
         if self.unread
-            && let Ok(old) = History::load(&self.history_path())
+            && let Ok(old) = History::load(&self.history_path(), !self.paths.portable)
         {
+            self.history.locked |= old.locked;
             self.history.append(old);
             self.history.trim(self.settings.max_items, self.settings.max_images);
             self.unread = false;
@@ -389,7 +390,7 @@ impl App {
     }
 
     fn save(&mut self, w: Win) -> bool {
-        let ok = self.read_late() && self.history.save(&self.history_path()).is_ok();
+        let ok = self.read_late() && self.history.save(&self.history_path(), !self.paths.portable).is_ok();
         if ok {
             self.save_failed = false;
         } else {
@@ -412,6 +413,7 @@ impl App {
         self.history.clear_unpinned();
         let broken = store::broken_copy(&self.history_path());
         let gone = !broken.exists() || std::fs::remove_file(&broken).is_ok();
+        self.history.locked &= !gone;
         if !(read && self.save(w) && gone) {
             dialogs::message(None, &tr("clear-failed"), &tr("app-title"), Icon::Error);
         }
@@ -510,6 +512,8 @@ impl App {
                 "hotkey-taken",
                 &[("hotkey", Arg::from(self.settings.hotkey.clone())), ("path", Arg::from(self.paths.config_dir.join("settings.toml").display().to_string()))],
             )
+        } else if self.history.locked {
+            tr("history-locked-short")
         } else if self.history.items.is_empty() {
             tr("empty")
         } else {
@@ -1050,6 +1054,15 @@ impl App {
         {
             let path = lbf_i18n::ltr(&self.paths.settings_file().display().to_string());
             t.notify(&tr("app-title"), &tr_args("settings-damaged", &[("path", Arg::Str(path))]));
+        }
+        if self.history.plain {
+            self.schedule_save(w); // written by an older version: encrypted from now on
+        }
+        if self.history.locked
+            && let Some(t) = &self.tray
+        {
+            let path = lbf_i18n::ltr(&store::broken_copy(&self.history_path()).display().to_string());
+            t.notify(&tr("app-title"), &tr_args("history-locked", &[("path", Arg::Str(path))]));
         }
         // The user's choice first, then well-known free-ish combinations. Never block startup.
         let candidates: Vec<Hotkey> = if self.settings.hotkey.trim().is_empty() {
